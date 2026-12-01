@@ -1,0 +1,44 @@
+# Service + Route for the API and (when TSAGENT_UI_DIR is set) the dashboard.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tsagent
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+spec:
+  selector:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/instance: tsagent
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: tsagent
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+  annotations:
+    # The dashboard holds a Server-Sent Events connection open; the router's default 30s
+    # server timeout would cut it every half minute. The UI reconnects, but the churn is
+    # visible and the event replay on each reconnect is wasted work.
+    haproxy.router.openshift.io/timeout: 1h
+spec:
+  # host: tsagent.apps.<cluster-domain>   # uncomment to pin it
+  to:
+    kind: Service
+    name: tsagent
+    weight: 100
+  port:
+    targetPort: http
+  # Edge TLS is enough: the Route terminates it and the pod speaks plain HTTP. To push TLS all
+  # the way to the pod, use the service-serving-cert component instead.
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None

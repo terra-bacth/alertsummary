@@ -465,3 +465,36 @@ async def test_a_server_side_context_rejection_is_not_retried(tmp_path, patch_li
         await gateway.complete("report", [{"role": "user", "content": "x"}], max_tokens=64)
 
     assert len(calls) == 1
+
+
+# -- api keys ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reference", "env", "expected"),
+    [
+        ("", {}, ""),                                  # no key
+        ("123", {}, "123"),                            # a literal placeholder, not a var name
+        ("TSAGENT_VLLM_API_KEY", {}, ""),              # looks like a var, unset: send nothing
+        ("TSAGENT_VLLM_API_KEY", {"TSAGENT_VLLM_API_KEY": "sk-real"}, "sk-real"),
+        ("plain:MY_UPPER_KEY", {}, "MY_UPPER_KEY"),    # escape hatch for a real all-caps key
+    ],
+)
+def test_api_key_reference_resolution(monkeypatch, reference, env, expected):
+    """Sending the *variable name* as a bearer token is how a missing Secret becomes a 401."""
+    from tsagent.llm.gateway import resolve_api_key
+
+    monkeypatch.delenv("TSAGENT_VLLM_API_KEY", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert resolve_api_key(reference) == expected
+
+
+async def test_num_ctx_is_sent_as_an_ollama_option(tmp_path, patch_litellm):
+    """Ollama defaults to a 2048-token context and truncates silently; num_ctx is the fix."""
+    calls = patch_litellm(lambda kwargs, n: fake_response('{"a": 1}'))
+    gateway = LLMGateway(_cfg(tmp_path, num_ctx=8192))
+
+    await gateway.complete("planner", [{"role": "user", "content": "x"}])
+
+    assert calls[0]["extra_body"] == {"num_ctx": 8192}

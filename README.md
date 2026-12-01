@@ -118,6 +118,18 @@ Change `default_profile` in `config/llm.yaml` (or set `TSAGENT_LLM_PROFILE`). Pe
 
 `fallback_chain` is empty by default on purpose: incident context contains node names and log excerpts, so falling back from a local model to a public provider is an egress decision an operator should opt into explicitly.
 
+Every profile can be verified against the live endpoints — Route reachable, served model name
+matches the config, JSON schema actually enforced by the server, context window the size the
+config claims:
+
+```bash
+python -m tsagent preflight                     # or in a pod: oc exec deploy/tsagent -- ...
+curl -s http://localhost:8080/api/preflight | jq
+```
+
+With several models behind different Routes this is the difference between "the report step
+failed" and "the Route was serving a differently-named model".
+
 ## Safety model
 
 The Node Agent is read-only by construction, not by instruction:

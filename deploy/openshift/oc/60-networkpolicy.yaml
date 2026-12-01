@@ -1,0 +1,54 @@
+# Ingress only. Egress is deliberately NOT restricted.
+#
+# The reason, so it is a decision rather than an omission: this deployment talks to four vLLM
+# Routes, one Ollama Route, a Prometheus and possibly directors — all reached through the
+# OpenShift router or out through the corporate proxy, so their IPs are the router's and change
+# without notice. A default-deny egress rule would have to open 443 (and the proxy port) to
+# whatever the router resolves to; at that point it constrains only the ports, and it silently
+# breaks any new Route you point a profile at — the kind of failure that takes an incident to
+# notice.
+#
+# What is still enforced:
+#   * ingress: only the router and monitoring namespaces may reach port 8080.
+#   * the app itself: the SSH allow-list, and hosts not in the overcloud inventory are refused
+#     before any ssh is attempted (src/tsagent/tools/ssh.py).
+#
+# To tighten egress later, add an Egress stanza allowing:
+#   - DNS: ports 53/5353 to openshift-dns
+#   - the router: TCP 80/443 to the ingress namespace, plus the proxy port if one is in use
+#   - Prometheus and director SSH by their actual addresses
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tsagent
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tsagent
+      app.kubernetes.io/instance: tsagent
+  policyTypes:
+    - Ingress
+  ingress:
+    # AlertManager posting /alerts, Prometheus scraping /metrics, and the router for the Route.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              network.openshift.io/policy-group: ingress
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-user-workload-monitoring
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Anything inside the project (e.g. a local AlertManager, a smoke test).
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8080

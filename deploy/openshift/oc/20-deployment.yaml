@@ -1,0 +1,199 @@
+# Application workload for tsagent.
+#
+# One replica, Recreate strategy, read-only root filesystem — the same constraints the Helm
+# chart enforces, spelled out here so this path needs no Helm to be correct:
+#
+#   * SQLite (case store + LangGraph checkpointer) on a ReadWriteOnce volume cannot be held by
+#     two pods, so the old pod must release the mount before the new one starts.
+#   * The SSE event bus is in-process, so a second replica would serve a different event stream.
+#   * readOnlyRootFilesystem means anything that writes needs an explicit volume (see /tmp).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tsagent
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/instance: tsagent
+    app.kubernetes.io/part-of: tsagent
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tsagent
+      app.kubernetes.io/instance: tsagent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tsagent
+        app.kubernetes.io/instance: tsagent
+      annotations:
+        # ConfigMap edits do not roll the pod on their own. Run:
+        #   oc rollout restart deploy/tsagent -n tsagent
+        # (Kustomize's hash suffix and Helm's checksum annotation automate this; plain
+        # `oc apply` cannot, because nothing changes in this pod template when a ConfigMap does.)
+        tsagent.io/config-source: configmap/tsagent-config
+    spec:
+      serviceAccountName: tsagent
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tsagent
+          # Built in-cluster from this repo: `oc start-build tsagent --follow`.
+          # Any registry works: replace with e.g. quay.io/acme/tsagent:1.2.3.
+          image: image-registry.openshift-image-registry.svc:5000/tsagent/tsagent:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            # TSAGENT_* process settings and the LLM Route endpoints.
+            - configMapRef:
+                name: tsagent-env
+            # Any secret-backed env vars: TSAGENT_DIRECTOR_PASSWORD, TSAGENT_PROM_TOKEN,
+            # per-profile API keys. Optional: metrics-only runs need none of them.
+            #   oc create secret generic tsagent-env-secrets \
+            #     --from-literal=TSAGENT_DIRECTOR_PASSWORD=... --from-literal=TSAGENT_PROM_TOKEN=...
+            - secretRef:
+                name: tsagent-env-secrets
+                optional: true
+          env:
+            # Managed here so they always match the mounts below — not knobs to tune in the
+            # ConfigMap.
+            - name: TSAGENT_CONFIG_DIR
+              value: /etc/tsagent/config
+            - name: TSAGENT_DB_PATH
+              value: /opt/app-root/data/cases.db
+            - name: TSAGENT_CHECKPOINT_PATH
+              value: /opt/app-root/data/checkpoints.db
+            - name: TSAGENT_PORT
+              value: "8080"
+            # Serves the built dashboard from the same Route (no CORS). "" disables the UI.
+            - name: TSAGENT_UI_DIR
+              value: /opt/app-root/src/web/dist
+            # No known_hosts key in the Secret means SSH host keys are not verified; the app
+            # logs a warning on every connection rather than pretending otherwise.
+            - name: TSAGENT_SSH__KNOWN_HOSTS
+              value: ""
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tsagent/config
+              readOnly: true
+            # Each ConfigMap is also mounted as its own file/dir. A ConfigMap volume mount
+            # replaces what it shadows, so without these the config/ directory would only ever
+            # contain settings.yaml, llm.yaml and clusters.yaml.
+            - name: allowlist
+              mountPath: /etc/tsagent/config/ssh_allowlist.yaml
+              subPath: ssh_allowlist.yaml
+              readOnly: true
+            - name: runbooks
+              mountPath: /etc/tsagent/config/runbooks
+              readOnly: true
+            - name: knowledge
+              mountPath: /etc/tsagent/config/promql_library.yaml
+              subPath: promql_library.yaml
+              readOnly: true
+            - name: knowledge
+              mountPath: /etc/tsagent/config/metrics
+              readOnly: true
+            - name: ssh
+              mountPath: /etc/tsagent/ssh
+              readOnly: true
+            - name: data
+              mountPath: /opt/app-root/data
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+      volumes:
+        - name: config
+          configMap:
+            name: tsagent-config
+        - name: allowlist
+          configMap:
+            name: tsagent-allowlist
+        - name: runbooks
+          configMap:
+            name: tsagent-runbooks
+        - name: knowledge
+          configMap:
+            name: tsagent-knowledge
+        # SSH material. Missing keys are tolerated: no key means metrics-only investigations.
+        #   oc create secret generic tsagent-ssh \
+        #     --from-file=sshPrivateKey=$HOME/.ssh/tsagent_ed25519 \
+        #     --from-file=sshKnownHosts=./known_hosts
+        - name: ssh
+          secret:
+            secretName: tsagent-ssh
+            optional: true
+            items:
+              - key: sshPrivateKey
+                path: id_ed25519
+                mode: 0400
+              - key: sshKnownHosts
+                path: known_hosts
+                mode: 0444
+        - name: data
+          persistentVolumeClaim:
+            claimName: tsagent-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tsagent
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tsagent-data
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi

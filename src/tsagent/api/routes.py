@@ -233,6 +233,24 @@ async def trigger_demo(request: Request, background: bool = True) -> dict:
     return {"started": True, "incident_id": incident_id}
 
 
+@router.get("/api/preflight")
+async def api_preflight(request: Request, timeout: float | None = Query(default=None, ge=1, le=600)):
+    """Verify every configured LLM profile, live. Read-only; spends one tiny call each.
+
+    This exists because "the report failed" and "the Route behind it was serving a different
+    model" look identical from the dashboard. It answers the second question directly.
+    """
+    from tsagent.config import get_settings
+    from tsagent.llm import LLMGateway
+    from tsagent.llm.preflight import preflight
+
+    deps = getattr(request.app.state, "deps", None)
+    gateway = getattr(deps, "gateway", None)
+    if not isinstance(gateway, LLMGateway):
+        gateway = LLMGateway(get_settings().config_dir / "llm.yaml")
+    return await preflight(gateway, timeout=timeout)
+
+
 @router.get("/api/overview")
 async def overview(request: Request) -> dict:
     """One call giving the dashboard all the top-level state it needs to render."""

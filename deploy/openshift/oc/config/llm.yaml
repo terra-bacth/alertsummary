@@ -1,0 +1,91 @@
+# LLM profiles for the OpenShift deploy/openshift/oc/ bundle.
+#
+# This file is the SEED for a ConfigMap that lives in the cluster. It is applied only if the
+# ConfigMap does not exist yet (apply -f skips what is already there), so after the first
+# install the cluster copy is the source of truth and this file is documentation and a
+# disaster-recovery starting point. See deploy/openshift/oc/README.md.
+#
+# ---------------------------------------------------------------------------------------------
+# Filling in your estate. For every endpoint you run, one profile:
+#
+#   vLLM (OpenAI-compatible, served through a Route):
+#     model: hosted_vllm/<the exact string passed to --model>
+#     api_base: http://<route-host>/v1
+#     max_context_tokens: <the --max-model-len of that deployment>   # 4096 if the flag is absent
+#     structured_output: json_schema
+#
+#   Ollama:
+#     model: ollama_chat/<name:tag>      # ollama_chat, not ollama: only the chat route turns
+#                                        # response_format into Ollama's schema `format`
+#     api_base: http://<route-host>      # NO /v1 — Ollama's native API lives at the root
+#     num_ctx: 8192                      # Ollama's default is 2048 and it truncates SILENTLY
+#
+# Verify the lot without waiting for an incident:
+#     oc exec deploy/tsagent -- python -m tsagent preflight
+#     curl http://<tsagent-route>/api/preflight | jq
+# ---------------------------------------------------------------------------------------------
+
+default_profile: llama31-8b
+
+defaults:
+  timeout_seconds: 500
+  max_tokens: 1024
+  temperature: 0.1
+  # A CPU vLLM needs several attempts; a second endpoint that is simply down does not. Three is
+  # a middle ground — the preflight is what catches a permanently broken endpoint.
+  max_attempts: 3
+  retry_backoff_seconds: 2
+  structured_output: json_schema
+
+profiles:
+  # --- the four vLLM endpoints --------------------------------------------------------------
+  # Names below are placeholders: the Route host and the served model name are the two things
+  # that must match what is deployed. A wrong model name is a 404 on every call (the preflight
+  # catches it before an incident does).
+  llama31-8b:
+    model: hosted_vllm/meta-llama/Llama-3.1-8B-Instruct
+    api_base: "${LLAMA31_API_BASE:-http://llama31-vllm.apps.example.com/v1}"
+    api_key_env: ""
+    max_context_tokens: 32768
+  qwen3-32b:
+    model: hosted_vllm/${QWEN3_SERVED_NAME:-Qwen/Qwen3-32B}
+    api_base: "${QWEN3_API_BASE:-http://qwen3-vllm.apps.example.com/v1}"
+    api_key_env: ""
+    max_context_tokens: 32768
+  llama4-16b:
+    model: hosted_vllm/${LLAMA4_SERVED_NAME:-meta-llama/Llama-4-Scout-17B-16E-Instruct}
+    api_base: "${LLAMA4_API_BASE:-http://llama4-vllm.apps.example.com/v1}"
+    api_key_env: ""
+    max_context_tokens: 32768
+  # A fourth vLLM endpoint. Rename it to what it actually runs — this is the profile to delete
+  # or duplicate when you add models.
+  vllm-extra:
+    model: hosted_vllm/${VLLM_EXTRA_SERVED_NAME:-Qwen/Qwen2.5-7B-Instruct}
+    api_base: "${VLLM_EXTRA_API_BASE:-http://vllm-extra.apps.example.com/v1}"
+    api_key_env: ""
+    max_context_tokens: 32768
+
+  # --- the Ollama endpoint -------------------------------------------------------------------
+  ollama-llama3-8b:
+    model: ollama_chat/${OLLAMA_MODEL:-llama3.1:8b}
+    api_base: "${OLLAMA_API_BASE:-http://ollama.apps.example.com}"
+    api_key_env: ""
+    # Ollama runs the model at the context it is asked for; the server default (2048) is
+    # smaller than a single agent prompt on a busy incident, and it truncates without an error.
+    num_ctx: 8192
+
+# Per-agent routing. Left empty on purpose: with several endpoints, the safe default is every
+# agent on the profile you trust most, and routing added deliberately. Fill in only profiles
+# that exist — an override naming a missing profile fails that agent on every incident.
+#
+#   planner: qwen3-32b        # strongest general reasoner for the plan
+#   report: qwen3-32b         # and for the RCA
+#   promql: llama31-8b
+#   reflection: llama31-8b    # extra calls per step; keep this one cheap
+#   decision: llama31-8b
+#   node_agent: llama31-8b
+per_agent_overrides: {}
+
+# Tried in order when the selected profile keeps failing. Every entry costs the full retry
+# budget of the profile before it, so keep this short; it is not a load-balancing pool.
+fallback_chain: []

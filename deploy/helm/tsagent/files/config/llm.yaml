@@ -50,10 +50,17 @@ profiles:
     api_key_env: "TSAGENT_VLLM_API_KEY"
     structured_output: json_schema
   ollama:
-    model: "ollama/llama3.2:3b"
+    # ollama_chat/, not ollama/: only the chat route turns response_format into Ollama's
+    # structured-output `format` field. The gateway rewrites `ollama/` to `ollama_chat/` and
+    # logs it, but write the right one.
+    model: "ollama_chat/llama3.2:3b"
+    # Native API at the root — no /v1 (that is the OpenAI shim, which not every build mounts).
     api_base: "http://ollama.llm-serving.svc:11434"
     structured_output: json_schema
     max_context_tokens: 8192
+    # Ollama's server default is a 2048-token context and it TRUNCATES silently — no error, no
+    # marker, just a shorter prompt. num_ctx is the only thing that sets it per request.
+    num_ctx: 8192
   gemini:
     model: "gemini/gemini-2.5-pro"
     api_key_env: "GEMINI_API_KEY"

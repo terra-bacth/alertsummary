@@ -1,0 +1,38 @@
+# Process settings (TSAGENT_*) and secret references for tsagent.
+#
+# Everything here can also be set with `oc set env deploy/tsagent NAME=value`, which edits the
+# Deployment rather than this ConfigMap. Both work; this file is for the settings you want
+# versioned. https://docs.openshift.com — "environment variables" — is the same mechanism.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tsagent-env
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+    app.kubernetes.io/component: config
+data:
+  TSAGENT_LOG_LEVEL: INFO
+  TSAGENT_LOG_FORMAT: json
+  TSAGENT_ACCESS_LOG: "true"
+  TSAGENT_HOST: 0.0.0.0
+  TSAGENT_PORT: "8080"
+  TSAGENT_CORS_ORIGINS: "*"
+  TSAGENT_METRICS_ENABLED: "true"
+  TSAGENT_TIMEOUT_KEEP_ALIVE: "5"
+  TSAGENT_TIMEOUT_GRACEFUL_SHUTDOWN: "20"
+  TSAGENT_FORWARDED_ALLOW_IPS: "*"
+  LITELLM_LOCAL_MODEL_COST_MAP: "True"
+  LITELLM_TELEMETRY: "False"
+  # Where the vLLM / Ollama Routes actually are. llm.yaml references these with ${VAR} so the
+  # Route list lives in one place instead of being repeated in every profile. Read from
+  # deploy/openshift/oc/config/endpoints.properties; comments there are not rendered.
+  LLAMA31_API_BASE: "http://llama31-vllm.apps.example.com/v1"
+  QWEN3_API_BASE: "http://qwen3-vllm.apps.example.com/v1"
+  LLAMA4_API_BASE: "http://llama4-vllm.apps.example.com/v1"
+  VLLM_EXTRA_API_BASE: "http://vllm-extra.apps.example.com/v1"
+  OLLAMA_API_BASE: "http://ollama.apps.example.com"
+  QWEN3_SERVED_NAME: "Qwen/Qwen3-32B"
+  LLAMA4_SERVED_NAME: "meta-llama/Llama-4-Scout-17B-16E-Instruct"
+  VLLM_EXTRA_SERVED_NAME: "Qwen/Qwen2.5-7B-Instruct"
+  OLLAMA_MODEL: "llama3.1:8b"

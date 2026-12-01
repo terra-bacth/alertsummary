@@ -275,6 +275,38 @@ profiles:
 
 ---
 
+## Plain `oc apply` (no Helm, no Kustomize)
+
+`deploy/openshift/oc/` is a numbered manifest bundle for a single project, aimed at the case
+this repo is often deployed into: several LLMs behind different Routes (some vLLM, some
+Ollama), config owned by the cluster rather than by git. ConfigMaps are the source of truth
+after first install; the bundle ships the seed YAML.
+
+```bash
+oc new-project tsagent
+oc apply -f deploy/openshift/oc/10-configmaps.yaml
+oc apply -f deploy/openshift/oc/30-env.yaml       # TSAGENT_* and the LLM Route endpoints
+oc apply -f deploy/openshift/oc/20-deployment.yaml
+oc apply -f deploy/openshift/oc/40-service-route.yaml
+oc apply -f deploy/openshift/oc/60-networkpolicy.yaml
+```
+
+Full runbook, including filling in 4 vLLM + 1 Ollama endpoints and the `oc exec ... preflight`
+check: [`deploy/openshift/oc/README.md`](openshift/oc/README.md).
+
+### LLM preflight
+
+Every profile can be verified against the live estate — Route reachable, served model name
+matches, JSON schema actually enforced, context window the size the config claims:
+
+```bash
+oc exec deploy/tsagent -n tsagent -- python -m tsagent preflight
+curl -s https://<tsagent-route>/api/preflight | jq
+```
+
+This is the fastest way to answer "why did the report step fail" when five models are served
+by five other people's deployments.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |

@@ -1,0 +1,16 @@
+# Trust the cluster's own CA inside the pod, so HTTPS Routes to vLLM / Ollama / Prometheus can
+# be called without `verify_ssl: false` in clusters.yaml or NODE_TLS_REJECT_UNAUTHORIZED=0.
+#
+# The Cluster Network Operator fills this ConfigMap because of the label; nothing here guesses
+# which CAs a cluster uses. Apply it only when your LLM Routes are https:// and the pod logs
+# certificate errors — then add the mount and env vars described in README.md ("HTTPS Routes").
+# Unused, it costs one empty ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tsagent-trusted-ca
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+    # The label the Cluster Network Operator watches.
+    config.openshift.io/inject-trusted-cabundle: "true"

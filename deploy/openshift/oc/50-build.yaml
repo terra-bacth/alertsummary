@@ -1,0 +1,60 @@
+# Build the image inside OpenShift from this repository. Nothing needs Docker locally.
+#
+#   oc start-build tsagent --follow -n tsagent
+#
+# A Deployment image trigger is NOT set here on purpose: a plain `oc apply` re-applies this
+# Deployment on every config change, and a trigger would turn that into an image pull dance.
+# Roll it yourself when a build finishes:
+#
+#   oc start-build tsagent --follow && oc rollout latest deploy/tsagent
+#
+# Already have an image in a registry? Delete this file's two objects and set `image:` in
+# 20-deployment.yaml.
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: tsagent
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+spec:
+  lookupPolicy:
+    local: true
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: tsagent
+  labels:
+    app.kubernetes.io/name: tsagent
+    app.kubernetes.io/part-of: tsagent
+spec:
+  output:
+    to:
+      kind: ImageStreamTag
+      name: tsagent:latest
+  runPolicy: Serial
+  source:
+    type: Git
+    # Point at the repository and branch that should be built. For a private repo create a
+    # basic-auth source secret and reference it:
+    #   oc create secret generic git-creds --type=kubernetes.io/basic-auth \
+    #     --from-literal=username=<user> --from-literal=password=<token>
+    #   ... source: { sourceSecret: { name: git-creds } }
+    git:
+      uri: https://github.com/terra-bacth/alertsummary.git
+      ref: main
+    # The repo ships a Dockerfile; the OpenShift builder uses it as-is.
+    contextDir: /
+  strategy:
+    type: Docker
+    dockerStrategy:
+      dockerfilePath: Dockerfile
+      # Disconnected cluster: point at your mirrors instead of PyPI/npm.
+      # buildArgs:
+      #   - name: PIP_INDEX_URL
+      #     value: https://nexus.example.com/repository/pypi/simple
+  triggers:
+    - type: ConfigChange
+  successfulBuildsHistoryLimit: 3
+  failedBuildsHistoryLimit: 3

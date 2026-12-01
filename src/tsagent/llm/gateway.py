@@ -27,6 +27,11 @@ T = TypeVar("T", bound=BaseModel)
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
+_ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+_LITERAL_KEY_PREFIX = "plain:"
+_OLLAMA_COMPLETION_PREFIX = "ollama/"
+_OLLAMA_CHAT_PREFIX = "ollama_chat/"
+
 
 class LLMError(RuntimeError):
     """Raised when every profile in the chain failed, or a profile is unusable."""
@@ -177,6 +182,37 @@ def _is_guided_decoding_error(exc: Exception) -> bool:
     return "not support" in text and ("json" in text or "schema" in text)
 
 
+def resolve_api_key(reference: str) -> str:
+    """The key a profile's ``api_key_env`` points at, or "" when there is none.
+
+    An all-caps, whitespace-free string is treated as an *environment variable name* and
+    looked up, because that is what the field is called and what the docs say. Anything else is
+    the key itself. That makes ``api_key_env: "123"`` work (the labs use a literal placeholder)
+    without logging "config references ${123}" or quietly sending a bogus bearer token, and it
+    keeps ``api_key_env: TSAGENT_VLLM_API_KEY`` reading from the Secret.
+
+    A name that points at nothing yields "" — no header. Sending the *name* as a bearer token is
+    what a naive ``os.environ.get(name) or name`` does, and it turns a missing Secret into a 401
+    that reads like the server rejected the request.
+    """
+    reference = (reference or "").strip()
+    if not reference:
+        return ""
+    if reference.startswith(_LITERAL_KEY_PREFIX):
+        return reference[len(_LITERAL_KEY_PREFIX):]
+    from_env = os.environ.get(reference)
+    if from_env:
+        return from_env
+    if _ENV_NAME.fullmatch(reference):
+        # Looks like a variable name but nothing is set: almost certainly a missing Secret key.
+        logger.warning(
+            "api_key_env %r looks like an environment variable name but is not set; sending no "
+            "API key. Use 'plain:%s' if it really is the key.", reference, reference,
+        )
+        return ""
+    return reference
+
+
 def _resolves(model: str) -> bool:
     """Whether LiteLLM can route this model name on its own.
 
@@ -210,7 +246,13 @@ class LLMResponse:
 class ProfileConfig(BaseModel):
     model: str
     api_base: str | None = None
+    # Name of an env var holding the key, or the literal key itself. "plain:X" forces the literal
+    # reading — needed when a real key looks like a variable name (all-caps, no whitespace).
     api_key_env: str = ""
+    # Ollama only: the context window to run this model at. The server default is 2048 tokens,
+    # so without this a long prompt is silently truncated (no error, no marker) — unlike vLLM,
+    # where the same mistake shows up as a 400. Sent as the num_ctx option via extra_body.
+    num_ctx: int | None = None
     timeout_seconds: int = 300
     max_tokens: int = 1024
     temperature: float = 0.1
@@ -258,6 +300,17 @@ class LLMGateway:
         should fail at boot rather than quietly degrade every investigation.
         """
         for name, profile in self.profiles.items():
+            # `ollama/foo` resolves, but only the `ollama_chat/` route turns response_format
+            # into Ollama's structured-output `format` field; the legacy completion route
+            # ignores it. Silent difference between "asked for a schema" and "got one".
+            if profile.model.startswith(_OLLAMA_COMPLETION_PREFIX):
+                fixed = _OLLAMA_CHAT_PREFIX + profile.model[len(_OLLAMA_COMPLETION_PREFIX):]
+                logger.info(
+                    "profile '%s': %r uses the Ollama completion route, which ignores "
+                    "response_format; using %r for structured output.",
+                    name, profile.model, fixed,
+                )
+                profile.model = fixed
             if _resolves(profile.model):
                 continue
             if profile.api_base:
@@ -407,10 +460,13 @@ class LLMGateway:
         }
         if profile.api_base:
             kwargs["api_base"] = profile.api_base
-        if profile.api_key_env:
-            key = os.environ.get(profile.api_key_env)
-            if key:
-                kwargs["api_key"] = key
+        key = resolve_api_key(profile.api_key_env)
+        if key:
+            kwargs["api_key"] = key
+        if profile.num_ctx:
+            # Ollama reads num_ctx from the options block; LiteLLM forwards an OpenAI-style
+            # extra_body verbatim, so this is how the option gets there. Harmless elsewhere.
+            kwargs["extra_body"] = {"num_ctx": profile.num_ctx}
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
