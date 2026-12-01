@@ -50,8 +50,8 @@ class NodeCommand(BaseModel):
 
 
 class RCA(BaseModel):
-    root_cause: str = Field(default="", max_length=200)
+    root_cause: str = Field(default="", max_length=400)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
-    recommendations: list[str] = Field(default_factory=list, max_length=3)
-    caveats: list[str] = Field(default_factory=list, max_length=2)
-    timeline: list[str] = Field(default_factory=list, max_length=3)
+    recommendations: list[str] = Field(default_factory=list, max_length=4)
+    caveats: list[str] = Field(default_factory=list, max_length=3)
+    timeline: list[str] = Field(default_factory=list, max_length=4)

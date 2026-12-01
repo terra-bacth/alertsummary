@@ -528,15 +528,20 @@ class SSHExecutor:
                 "host label %r matches %d inventory entries on its first label; refusing to guess",
                 node, len(matches),
             )
-        # Fallback: try director DNS resolution when inventory is empty.
-        resolved = await self._resolve_via_director(node)
-        if resolved:
-            logger.info(
-                "resolved node %r via director DNS -> %s (added to ephemeral inventory)",
-                node, resolved,
-            )
-            self._inventory[node] = resolved
-            return resolved
+        # Fallback: try director DNS resolution when inventory is empty — that is, when the
+        # undercloud could not be asked at all. When the inventory *is* populated and this host
+        # is not in it, asking dnsmasq to resolve an arbitrary alarm-supplied name can only
+        # produce false positives (a name that happens to resolve outside the ctlplane), so the
+        # answer is no.
+        if not inventory:
+            resolved = await self._resolve_via_director(node)
+            if resolved:
+                logger.info(
+                    "resolved node %r via director DNS -> %s (inventory lookup was empty)",
+                    node, resolved,
+                )
+                self._inventory[node] = resolved
+                return resolved
         return None
 
     async def _resolve_via_director(self, node: str) -> str | None:
@@ -588,27 +593,27 @@ class SSHExecutor:
         """Run an allow-listed read-only command on an overcloud node via the director hop."""
         validated = self.allowlist.validate(command, scope="overcloud")
         ip = await self.resolve_node(node)
-        user = await self.overcloud_user()
 
-        if ip:
-            # IPv6 addresses need brackets for SSH: [2405:200::1]
-            ssh_ip = f"{ip}" if ":" in ip else ip
-            hop = (
-                f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no "
-                f"{user}@{ssh_ip} {shlex.quote(validated)}"
+        if not ip:
+            # The node label is attacker-adjacent input: it comes from alarm labels, which
+            # anyone able to push an alert can set. An unresolved host must never be handed to
+            # ssh as a target — a label like `-oProxyCommand=...`, or a hostname that happens to
+            # resolve outside the ctlplane, would then reach a shell. The inventory (and the
+            # director's own DNS, which resolve_node already consults) decides what is valid.
+            known = ", ".join(sorted(await self.list_nodes())[:8]) or "none discovered"
+            raise CommandNotAllowed(
+                f"node {node!r} is not in the overcloud inventory and the director's DNS did "
+                f"not resolve it; refusing to run {validated!r}. known: {known}"
             )
-            logger.info("node command on %s (%s): %s", node, ip, validated)
-        else:
-            # No IP from inventory or DNS — try SSH by hostname.
-            # The director's dnsmasq resolves overcloud FQDNs to ctlplane IPs.
-            logger.info(
-                "node command via hostname SSH (no IP): %s / %s",
-                node, validated,
-            )
-            hop = (
-                f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no "
-                f"{user}@{node} {shlex.quote(validated)}"
-            )
+
+        user = await self.overcloud_user()
+        # IPv6 addresses need brackets for SSH: [2405:200::1]
+        ssh_ip = f"{ip}" if ":" in ip else ip
+        hop = (
+            f"ssh -o BatchMode=yes -o StrictHostKeyChecking=no "
+            f"{user}@{ssh_ip} {shlex.quote(validated)}"
+        )
+        logger.info("node command on %s (%s): %s", node, ip, validated)
 
         wrapped = f"sudo -u {shlex.quote(self.director.stack_user)} -i bash -c {shlex.quote(hop)}"
         return await self._run_raw(wrapped, target=node)

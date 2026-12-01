@@ -27,12 +27,15 @@ report:
   notify_timeout_seconds: 15
   # Env var holding a bearer token for the webhook (e.g. from the tsagent Secret). Empty: no auth.
   notify_token_env: ""
-  # RCA prompt budget. Sized for an 8B model with a 4096-token context; raise these when the
-  # report agent runs on a larger-context model.
-  max_tokens: 900
-  evidence_items: 6
-  evidence_max_chars: 1500
-  evidence_result_chars: 250
+  # RCA prompt budget. These are size limits, not quality limits: the evidence tables in the
+  # rendered report are built from raw evidence, not from this prompt, so trimming here only
+  # narrows what the model may reason over. The prompt itself stays around 1.5k tokens, which
+  # leaves a 32768-token vLLM deployment (and its 8k CPU prefill chunk) plenty of headroom, and
+  # llm.yaml's max_context_tokens is checked before the request is sent.
+  max_tokens: 900 # completion cap for the RCA JSON — the largest output of any agent
+  evidence_items: 6 # per source (metrics, node); the report renders all evidence regardless
+  evidence_max_chars: 1500 # hard total for each digest in the prompt
+  evidence_result_chars: 250 # per individual result, before the total clamp
 
 ssh:
   connect_timeout_seconds: 30
@@ -42,7 +45,8 @@ ssh:
   # clusters.yaml wins). On OpenShift the chart mounts the Secret key sshKnownHosts here.
   # Empty disables host-key verification and logs a warning on every connection.
   known_hosts: ""
-  # Command output is trimmed to this many characters before it reaches a prompt.
+  # Command output is trimmed to this many characters before it reaches a prompt. The full
+  # output is still persisted as evidence and rendered into the report.
   output_max_chars: 1500
 
 events:

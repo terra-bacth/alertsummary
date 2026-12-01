@@ -70,10 +70,11 @@ async def report_node(state: IncidentState, deps: GraphDeps) -> dict:
             "content": (
                 f"{incident_header(state)}\n\n"
                 f"Hypotheses: {'; '.join(plan.get('hypotheses') or []) or 'none'}\n\n"
-                # Keep the evidence bounded: the 8B model has a 4096-token context
-                # window, and a podman ps / pcs status dump across retries easily
-                # exceeds it, failing the whole report step. max_chars here is the
-                # hard TOTAL budget for each digest; result_chars caps each result.
+                # Keep the evidence bounded: podman ps / pcs status dumps are
+                # unbounded, and what the model reads is a summary of what was
+                # collected. max_chars is the hard TOTAL budget for each digest;
+                # result_chars caps each result. Budget exhaustion is checked against
+                # the profile's max_context_tokens before the request leaves the pod.
                 f"Metric evidence:\n{evidence_digest(promql_evidence, **budget)}\n\n"
                 f"Node evidence:\n{evidence_digest(node_evidence, **budget)}\n\n"
                 'Reply with JSON only: {"root_cause": "...", "confidence": 0.0, '

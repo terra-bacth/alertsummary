@@ -21,8 +21,13 @@ SYSTEM = (
 )
 
 
-def _fallback_plan(state: IncidentState) -> InvestigationPlan:
-    """Used when the LLM is unreachable — a generic plan still beats no investigation."""
+def _fallback_plan(state: IncidentState, max_checks: int = 3) -> InvestigationPlan:
+    """Used when the LLM is unreachable — a generic plan still beats no investigation.
+
+    Kept at or below ``InvestigationPlan``'s own list caps (3 checks) and the configured query
+    budget: building an over-long plan here raises a validation error in the one code path that
+    exists precisely because the model already failed.
+    """
     nodes = affected_nodes(state) or ["the affected node"]
     return InvestigationPlan(
         hypotheses=["Unable to reach the planning model; running a generic health sweep."],
@@ -30,8 +35,7 @@ def _fallback_plan(state: IncidentState) -> InvestigationPlan:
             {"goal": f"Is {nodes[0]} up and scraping?", "metric_hint": "up"},
             {"goal": "Filesystem usage on the affected node", "metric_hint": "node_filesystem_avail_bytes"},
             {"goal": "CPU and load on the affected node", "metric_hint": "node_load5"},
-            {"goal": "Memory pressure on the affected node", "metric_hint": "node_memory_MemAvailable_bytes"},
-        ],
+        ][: max(1, max_checks)],
     )
 
 
@@ -89,7 +93,7 @@ async def planner_node(state: IncidentState, deps: GraphDeps) -> dict:
             detail=f"Planner LLM unavailable ({exc}); a generic health sweep was used.",
         )
         return {
-            "plan": _fallback_plan(state).model_dump(),
+            "plan": _fallback_plan(state, max_checks=max_checks).model_dump(),
             "caveats": [f"Planner LLM unavailable ({exc}); a generic health sweep was used."],
         }
 

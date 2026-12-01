@@ -231,13 +231,93 @@ def _cfg(tmp_path, **profile_extra):
     return path
 
 
-async def test_response_format_is_sent_by_default(tmp_path, patch_litellm):
+async def test_response_format_mode_sends_the_openai_field(tmp_path, patch_litellm):
     calls = patch_litellm(lambda kwargs, n: fake_response('{"a": 1}'))
-    gateway = LLMGateway(_cfg(tmp_path))
+    gateway = LLMGateway(_cfg(tmp_path, structured_output="response_format"))
 
     await gateway.complete("planner", [{"role": "user", "content": "x"}], json_mode=True)
 
     assert calls[0]["response_format"] == {"type": "json_object"}
+
+
+async def test_json_schema_is_the_default_and_carries_the_schema(tmp_path, patch_litellm):
+    """vLLM's guided decoding is what makes one pass of JSON enough — no repair turn."""
+    calls = patch_litellm(lambda kwargs, n: fake_response('{"hypotheses": ["disk full"]}'))
+    gateway = LLMGateway(_cfg(tmp_path))
+
+    await gateway.complete_json("planner", [{"role": "user", "content": "x"}], Plan)
+
+    sent = calls[0]["response_format"]
+    assert sent["type"] == "json_schema"
+    assert sent["json_schema"]["name"] == "planner_output"
+    schema = sent["json_schema"]["schema"]
+    assert schema["properties"]["hypotheses"]["type"] == "array"
+    # A schema the backend cannot compile a grammar from would fail the whole request.
+    assert "$defs" not in json.dumps(schema) and "$ref" not in json.dumps(schema)
+
+
+async def test_a_server_that_rejects_json_schema_downgrades_to_prompting(tmp_path, patch_litellm):
+    """Some vLLM builds are missing the structured-output backend entirely."""
+    def handler(kwargs, n):
+        if "response_format" in kwargs:
+            raise RuntimeError("response_format json_schema is not supported by this server")
+        return fake_response('{"a": 1}')
+
+    calls = patch_litellm(handler)
+    gateway = LLMGateway(_cfg(tmp_path))
+
+    await gateway.complete("planner", [{"role": "user", "content": "x"}], json_mode=True)
+
+    assert "response_format" in calls[0] and "response_format" not in calls[1]
+    assert gateway.profiles["vllm"].structured_output == "prompt"
+
+
+async def test_the_prompt_fallback_still_carries_the_schema_as_an_instruction(
+    tmp_path, patch_litellm
+):
+    """Guided decoding constrains; a prompting fallback has to at least show the shape."""
+    calls = patch_litellm(lambda kwargs, n: fake_response('{"hypotheses": []}'))
+    gateway = LLMGateway(_cfg(tmp_path, structured_output="prompt"))
+
+    await gateway.complete_json("planner", [{"role": "system", "content": "You plan."}], Plan)
+
+    system = calls[0]["messages"][0]["content"]
+    assert "valid JSON object only" in system
+    assert "hypotheses" in system
+
+
+async def test_requests_over_the_context_budget_are_refused_before_they_are_sent(
+    tmp_path, patch_litellm
+):
+    """The 400 from vLLM is the symptom; the fix is not sending a request that cannot fit."""
+    calls = patch_litellm(lambda kwargs, n: fake_response('{"a": 1}'))
+    gateway = LLMGateway(_cfg(tmp_path, max_context_tokens=256, max_tokens=64))
+
+    with pytest.raises(LLMError, match="max_context_tokens"):
+        await gateway.complete(
+            "report", [{"role": "user", "content": "x" * 4000}], max_tokens=64
+        )
+    assert calls == []
+
+
+async def test_the_budget_counts_the_completion_cap_not_just_the_prompt(tmp_path, patch_litellm):
+    calls = patch_litellm(lambda kwargs, n: fake_response('{"a": 1}'))
+    gateway = LLMGateway(_cfg(tmp_path, max_context_tokens=400))
+
+    # ~300 prompt tokens fit; 300 + a 400-token answer does not.
+    with pytest.raises(LLMError, match="max_context_tokens"):
+        await gateway.complete("report", [{"role": "user", "content": "x" * 1050}], max_tokens=400)
+
+    assert calls == []
+
+
+async def test_a_request_inside_the_budget_is_sent_unchanged(tmp_path, patch_litellm):
+    calls = patch_litellm(lambda kwargs, n: fake_response('{"a": 1}'))
+    gateway = LLMGateway(_cfg(tmp_path, max_context_tokens=4096))
+
+    await gateway.complete("report", [{"role": "user", "content": "x" * 400}], max_tokens=200)
+
+    assert len(calls) == 1
 
 
 async def test_prompt_mode_instructs_instead_of_using_response_format(tmp_path, patch_litellm):
@@ -341,4 +421,47 @@ async def test_an_ordinary_error_does_not_trigger_a_downgrade(tmp_path, patch_li
     with pytest.raises(LLMError):
         await gateway.complete("planner", [{"role": "user", "content": "x"}], json_mode=True)
 
-    assert gateway.profiles["vllm"].structured_output == "response_format"
+    assert gateway.profiles["vllm"].structured_output == "json_schema"
+
+
+async def test_a_budget_refusal_is_not_retried_within_the_profile(tmp_path, patch_litellm):
+    """Retrying a prompt that cannot fit burns the retry budget on a deterministic failure."""
+    calls = patch_litellm(lambda kwargs, n: fake_response('{"a": 1}'))
+    config = {
+        "default_profile": "small",
+        "defaults": {"max_attempts": 3, "retry_backoff_seconds": 0},
+        "profiles": {
+            "small": {
+                "model": "hosted_vllm/qwen", "api_base": "http://vllm:8000/v1",
+                "max_context_tokens": 128, "max_tokens": 64,
+            },
+            "large": {"model": "anthropic/claude", "max_context_tokens": 200000},
+        },
+        "fallback_chain": ["large"],
+    }
+    path = tmp_path / "llm.yaml"
+    path.write_text(yaml.safe_dump(config))
+    gateway = LLMGateway(path)
+
+    response = await gateway.complete(
+        "report", [{"role": "user", "content": "x" * 2000}], max_tokens=64
+    )
+
+    # One refusal on 'small', then straight to 'large' — never three attempts on the same wall.
+    assert response.profile == "large"
+    assert [c["model"] for c in calls] == ["anthropic/claude"]
+
+
+async def test_a_server_side_context_rejection_is_not_retried(tmp_path, patch_litellm):
+    """When the server says 'too long', three attempts cannot make the prompt shorter."""
+    calls = patch_litellm(
+        lambda kwargs, n: (_ for _ in ()).throw(
+            RuntimeError("This model's maximum context length is 4096 tokens, but you requested 5000")
+        )
+    )
+    gateway = LLMGateway(_cfg(tmp_path))  # max_attempts: 2
+
+    with pytest.raises(LLMError, match="maximum context length"):
+        await gateway.complete("report", [{"role": "user", "content": "x"}], max_tokens=64)
+
+    assert len(calls) == 1

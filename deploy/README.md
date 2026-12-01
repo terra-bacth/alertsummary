@@ -97,7 +97,7 @@ helm test tsagent -n tsagent   # checks /readyz through the Service
 | Preset | Purpose |
 |---|---|
 | `values-openshift-prod.yaml` | service-CA TLS + reencrypt Route, known_hosts verification, JSON logs, demo off, trusted CA bundle, Prometheus RBAC |
-| `values-vllm.yaml` / `values-ollama.yaml` / `values-public-llm.yaml` | LLM backends |
+| `values-llama31-8b-cpu.yaml` / `values-vllm.yaml` / `values-ollama.yaml` / `values-public-llm.yaml` | LLM backends |
 
 `deploy/helm/tsagent/values.yaml` documents every value. The main groups:
 
@@ -243,6 +243,35 @@ These are needed before any file is read. The chart manages the ones marked †.
 Per-cluster settings (Prometheus URL/TLS/token, director host/user/auth/known_hosts/OSP version,
 label matchers) live in `clusters.yaml`. LLM endpoints, models, timeouts and fallbacks live in
 `llm.yaml`.
+
+### LLM profiles and context windows
+
+Each profile in `llm.yaml` carries two numbers that must agree with the server in front of it:
+
+```yaml
+profiles:
+  llama-lab:
+    model: hosted_vllm/meta-llama/Llama-3.1-8B-Instruct
+    api_base: "${LLAMA_API_BASE:-http://ollama-route-ns.apps.example/v1}"
+    structured_output: json_schema
+    max_context_tokens: 32768   # == vLLM --max-model-len
+    max_tokens: 900             # completion cap for this profile
+```
+
+* `max_context_tokens` is checked **before** a request is sent: prompt (estimated) plus the
+  completion cap must fit, or the call fails with a message naming the knob that is too large.
+  Set it to the deployment's `--max-model-len` (`vllm serve ... --max-model-len 32768`). Without
+  it the server's own 400 becomes the error you debug; with it, the step that would have failed
+  says why.
+* `structured_output: json_schema` sends the agent's Pydantic schema as a
+  `response_format: {type: json_schema}` — vLLM compiles it into a grammar, so the answer is
+  valid JSON of the right shape on the first pass and no repair call is spent. `response_format`
+  asks only for "some JSON"; `prompt` instructs the model in the system message. A server that
+  rejects the field is downgraded to `prompt` automatically, once, with a warning in the log.
+* The prompt budgets in `settings.yaml` (`report.evidence_max_chars`, `ssh.output_max_chars`,
+  `investigation.max_promql_queries`) and the window size are independent knobs: the report
+  renders every piece of evidence regardless of what the model was shown, so prefer a larger
+  window over a smaller prompt when the server can take it.
 
 ---
 

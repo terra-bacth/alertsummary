@@ -24,7 +24,11 @@ Each agent in the tsagent pipeline is named after a One Piece character whose ro
 
 ## Token Optimization Changes
 
-The following changes were made to fit within a 4096-token context on CPU inference:
+An earlier round shrank every budget to fit a 4096-token window. That trade is now explicit
+rather than global: prompts stay small because CPU prefill cost scales with them, but the window
+size comes from the deployment (`llm.yaml` → `max_context_tokens`, equal to vLLM's
+`--max-model-len`), and `values-llama31-8b-cpu.yaml` sizes its budgets for 32768. The table below
+records that earlier round; the current defaults are in `config/settings.yaml`.
 
 ### Config Defaults (`config.py`)
 | Setting | Old | New |

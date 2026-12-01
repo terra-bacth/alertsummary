@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -32,6 +32,15 @@ class LLMError(RuntimeError):
     """Raised when every profile in the chain failed, or a profile is unusable."""
 
 
+class ContextBudgetError(LLMError):
+    """The request cannot fit the profile's window.
+
+    Distinct from a provider fault: retrying it buys nothing (the prompt does not shrink), and
+    the message names the setting to change. ``complete`` therefore fails the profile at once and
+    moves on, rather than spending the retry budget on an error that is deterministic.
+    """
+
+
 _JSON_INSTRUCTION = "Respond with a single valid JSON object only — no prose, no code fence."
 
 # Substrings seen when a server rejects the response_format field itself rather than the request.
@@ -44,27 +53,128 @@ _GUIDED_DECODING_ERRORS = (
     "outlines",
     "xgrammar",
     "lm-format-enforcer",
+    "does not support",
+)
+
+# Substrings seen when the request simply did not fit the server's context window. This is the
+# failure the brain-dump prompts used to hit; a budget that adds up correctly, and a cap on
+# max_tokens, is the actual fix.
+_CONTEXT_ERRORS = (
+    "maximum context length",
+    "context length",
+    "max_model_len",
+    "max model length",
+    "too many tokens",
+    "reduce the length of the messages",
+    "prompt is too long",
 )
 
 
-def _nudge_json(messages: list[dict]) -> list[dict]:
-    """Add a JSON-only instruction without mutating the caller's list.
+def _is_context_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _CONTEXT_ERRORS)
+
+
+# Rough tokens-per-character for English prose and JSON. Deliberately pessimistic (a rule of
+# thumb for Llama's tokenizer is ~4 chars/token): over-estimating makes the pre-flight check
+# refuse a request that would just have fit, under-estimating makes it fail at the server.
+_CHARS_PER_TOKEN = 3.5
+_PER_MESSAGE_OVERHEAD = 8  # role markers and separators each message costs
+
+
+def estimate_tokens(messages: list[dict], max_tokens: int = 0) -> int:
+    """Conservative token estimate for a chat request, prompt + completion."""
+    chars = 0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):  # multimodal parts
+            chars += sum(len(str(part.get("text", ""))) for part in content if isinstance(part, dict))
+        chars += len(str(message.get("name") or ""))
+    return int(chars / _CHARS_PER_TOKEN) + _PER_MESSAGE_OVERHEAD * len(messages) + max_tokens
+
+
+def _budget_error(prompt_tokens: int, max_tokens: int, limit: int) -> str:
+    """Explain *which* prompt is too big — the number alone sends people to the wrong knob."""
+    return (
+        f"this prompt is roughly {prompt_tokens} tokens and completion is capped at {max_tokens}, "
+        f"so the request would not fit max_context_tokens={limit}. Shrink the prompt with "
+        f"report.evidence_max_chars / report.evidence_items, investigation.max_promql_queries or "
+        f"ssh.output_max_chars — or raise max_model_len on the vLLM server and this budget with it."
+    )
+
+
+# Keywords vLLM's structured-output backends compile into the grammar. Anything else in a
+# schema is ignored by the backend, and a validation rule that only exists server-side in
+# pydantic (maxLength, pattern, format) will *not* be enforced by the model — so it is dropped
+# rather than left in a schema that looks stricter than it is.
+_SCHEMA_KEYWORDS = frozenset(
+    {
+        "type", "properties", "required", "items", "enum", "const", "anyOf", "oneOf", "allOf",
+        "additionalProperties", "minItems", "maxItems", "minLength", "maxLength", "minimum",
+        "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "pattern", "title",
+        "description", "default",
+    }
+)
+
+
+def json_schema_for(model: type[BaseModel]) -> dict:
+    """A JSON Schema shaped for guided decoding rather than for documentation.
+
+    Pydantic emits `$ref`/`$defs` for nested models and `anyOf: [{type: X}, {type: null}]` for
+    optionals. Both are legal JSON Schema and both cost the grammar compiler time — and on CPU
+    inference compile time is paid per request. Nested schemas here are flat, so `$defs` are
+    inlined and stashed onto the object schema, which is the form vLLM's json_schema mode
+    accepts without a resolution step.
+    """
+    schema = model.model_json_schema()
+    defs = schema.pop("$defs", {})
+
+    def inline(node: Any) -> Any:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                resolved = defs.get(ref.removeprefix("#/$defs/"))
+                if resolved is not None:
+                    return inline(resolved)
+            return {k: inline(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [inline(item) for item in node]
+        return node
+
+    return {k: v for k, v in inline(schema).items() if k in _SCHEMA_KEYWORDS}
+
+
+def _nudge_json(messages: list[dict], json_schema: dict | None = None) -> list[dict]:
+    """Add a JSON-only instruction (and the shape, if known) without mutating the caller's list.
 
     The instruction is merged into the leading system message rather than appended as a second
     one: Llama and Qwen chat templates expect a single system turn at the front, and a trailing
     system message is either dropped or renders oddly depending on the template.
+
+    The schema is included because prompting cannot constrain decoding — showing the model the
+    exact keys and allowed values is the only lever left, and a 400-character hint is cheap next
+    to the repair call it saves.
     """
+    instruction = _JSON_INSTRUCTION
+    if json_schema:
+        instruction = f"{instruction}\nSchema: {json.dumps(json_schema, separators=(',', ':'))}"
     copied = [dict(m) for m in messages]
     for message in copied:
         if message.get("role") == "system":
-            message["content"] = f"{message.get('content', '')}\n{_JSON_INSTRUCTION}".strip()
+            message["content"] = f"{message.get('content', '')}\n{instruction}".strip()
             return copied
-    return [{"role": "system", "content": _JSON_INSTRUCTION}, *copied]
+    return [{"role": "system", "content": instruction}, *copied]
 
 
 def _is_guided_decoding_error(exc: Exception) -> bool:
     text = str(exc).lower()
-    return any(marker in text for marker in _GUIDED_DECODING_ERRORS)
+    if any(marker in text for marker in _GUIDED_DECODING_ERRORS):
+        return True
+    # "does not support" alone is too broad (models reject tools and images that way too), so it
+    # only counts as a structured-output rejection when the message is about JSON.
+    return "not support" in text and ("json" in text or "schema" in text)
 
 
 def _resolves(model: str) -> bool:
@@ -106,9 +216,15 @@ class ProfileConfig(BaseModel):
     temperature: float = 0.1
     max_attempts: int = 3
     retry_backoff_seconds: float = 2.0
-    # How to ask for JSON: "response_format" uses the OpenAI field (vLLM turns this into guided
-    # decoding, which some builds/backends reject outright); "prompt" just instructs the model.
-    structured_output: str = "response_format"
+    # Total context the server accepts per request (input + output). vLLM's number is whatever
+    # was passed as --max-model-len, and it is the number to set here: with prompt budgets that
+    # add up to more than this, the server rejects the request and the step fails. None disables
+    # the pre-flight budget check.
+    max_context_tokens: int | None = None
+    # How to ask for JSON: "response_format" sends the OpenAI field; "json_schema" adds the
+    # model's Pydantic schema so vLLM constrains decoding to it (the model cannot emit a
+    # malformed or over-long answer); "prompt" only instructs the model in the system message.
+    structured_output: Literal["json_schema", "response_format", "prompt"] = "json_schema"
 
 
 class LLMGateway:
@@ -194,6 +310,7 @@ class LLMGateway:
         tools: list[dict] | None = None,
         max_tokens: int | None = None,
         json_mode: bool = False,
+        json_schema: dict | None = None,
     ) -> LLMResponse:
         """Run a completion for ``agent_name``, walking the fallback chain on failure."""
         last_error: Exception | None = None
@@ -202,16 +319,35 @@ class LLMGateway:
             for attempt in range(1, profile.max_attempts + 1):
                 try:
                     return await self._call(
-                        agent_name, profile_name, profile, messages, tools, max_tokens, json_mode
+                        agent_name, profile_name, profile, messages, tools, max_tokens,
+                        json_mode, json_schema,
                     )
+                except ContextBudgetError as exc:
+                    # Deterministic: the prompt does not get smaller, so a retry cannot help.
+                    # Another profile may have a larger window, so the chain still advances.
+                    last_error = exc
+                    logger.error(
+                        "request does not fit profile=%s: %s", profile_name, exc,
+                    )
+                    break
                 except Exception as exc:  # noqa: BLE001 - provider errors are opaque by nature
+                    # The estimate said it fits but the server disagreed (a different tokenizer,
+                    # or max_context_tokens left unset). Same reasoning: do not retry, and turn
+                    # the provider's 400 into the knob that fixes it.
+                    if _is_context_error(exc):
+                        last_error = exc
+                        logger.error(
+                            "server rejected a request on profile=%s as too long: %s",
+                            profile_name, str(exc)[:300],
+                        )
+                        break
                     last_error = exc
                     # A server that rejects response_format will reject it every time, so flip
                     # this profile to prompt-based JSON for the rest of the process rather than
                     # burning the whole retry budget — and every future call — on the same error.
                     if (
                         json_mode
-                        and profile.structured_output == "response_format"
+                        and profile.structured_output != "prompt"
                         and _is_guided_decoding_error(exc)
                     ):
                         profile.structured_output = "prompt"
@@ -226,7 +362,7 @@ class LLMGateway:
                         try:
                             return await self._call(
                                 agent_name, profile_name, profile, messages, tools,
-                                max_tokens, json_mode,
+                                max_tokens, json_mode, json_schema,
                             )
                         except Exception as retry_exc:  # noqa: BLE001
                             last_error = retry_exc
@@ -255,15 +391,19 @@ class LLMGateway:
         tools: list[dict] | None,
         max_tokens: int | None,
         json_mode: bool,
+        json_schema: dict | None = None,
     ) -> LLMResponse:
         from litellm import acompletion  # imported lazily: heavy, and unused in unit tests
+
+        completion_cap = max_tokens or profile.max_tokens
+        self._check_context_budget(agent_name, profile_name, profile, messages, completion_cap)
 
         kwargs: dict[str, Any] = {
             "model": profile.model,
             "messages": messages,
             "timeout": profile.timeout_seconds,
             "temperature": profile.temperature,
-            "max_tokens": max_tokens or profile.max_tokens,
+            "max_tokens": completion_cap,
         }
         if profile.api_base:
             kwargs["api_base"] = profile.api_base
@@ -275,10 +415,28 @@ class LLMGateway:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         if json_mode:
-            if profile.structured_output == "response_format":
+            mode = profile.structured_output
+            logger.info(
+                "json mode: agent=%s mode=%s schema=%s",
+                agent_name, mode, "yes" if json_schema else "no",
+            )
+            if mode == "json_schema" and json_schema:
+                # vLLM compiles this into a grammar: the model physically cannot emit a key that
+                # is not in the schema, a list longer than maxItems, or a value outside an enum.
+                # That is what turns "one JSON step" into one pass instead of parse-retry-parse.
+                kwargs["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": f"{agent_name}_output",
+                        "schema": json_schema,
+                    },
+                }
+            elif mode in ("json_schema", "response_format"):
+                # json_schema mode with no schema to constrain to (a direct complete() call):
+                # ask for an object without guided decoding rather than falling back to prose.
                 kwargs["response_format"] = {"type": "json_object"}
             else:
-                kwargs["messages"] = _nudge_json(messages)
+                kwargs["messages"] = _nudge_json(messages, json_schema)
 
         started = time.perf_counter()
         response = await acompletion(**kwargs)
@@ -311,6 +469,36 @@ class LLMGateway:
         )
         return result
 
+    def _check_context_budget(
+        self,
+        agent_name: str,
+        profile_name: str,
+        profile: ProfileConfig,
+        messages: list[dict],
+        max_tokens: int,
+    ) -> None:
+        """Refuse a request that cannot fit ``max_context_tokens``, before it is sent.
+
+        Without this the request goes out, vLLM answers 400 "maximum context length", and the
+        step degrades — which is exactly how the report step used to fail on a 4k-window
+        deployment while every individual prompt looked reasonable. Checking first also turns a
+        provider error into a message that names the knob to turn.
+        """
+        limit = profile.max_context_tokens
+        if not limit:
+            return
+        prompt_tokens = estimate_tokens(messages)
+        if prompt_tokens + max_tokens <= limit:
+            return
+        logger.error(
+            "context budget exceeded: agent=%s profile=%s prompt~%d + completion %d > %d",
+            agent_name, profile_name, prompt_tokens, max_tokens, limit,
+        )
+        raise ContextBudgetError(
+            f"agent '{agent_name}' on profile '{profile_name}': "
+            + _budget_error(prompt_tokens, max_tokens, limit)
+        )
+
     # -- structured output --------------------------------------------------
 
     async def complete_json(
@@ -320,8 +508,19 @@ class LLMGateway:
         schema: type[T],
         max_tokens: int | None = None,
     ) -> T:
-        """Complete and validate against ``schema``, re-prompting once on a parse failure."""
-        response = await self.complete(agent_name, messages, max_tokens=max_tokens, json_mode=True)
+        """Complete and validate against ``schema``, re-prompting once on a parse failure.
+
+        With ``structured_output: json_schema`` the schema is sent to the server, so the first
+        answer already conforms and the repair turn below never runs. With the prompt fallback
+        it still does, exactly once — a small model gets a second try, not a loop.
+        """
+        response = await self.complete(
+            agent_name,
+            messages,
+            max_tokens=max_tokens,
+            json_mode=True,
+            json_schema=json_schema_for(schema),
+        )
         try:
             return schema.model_validate(extract_json(response.content))
         except (ValueError, ValidationError) as exc:
@@ -336,7 +535,13 @@ class LLMGateway:
                     ),
                 },
             ]
-            retry = await self.complete(agent_name, repair, max_tokens=max_tokens, json_mode=True)
+            retry = await self.complete(
+                agent_name,
+                repair,
+                max_tokens=max_tokens,
+                json_mode=True,
+                json_schema=json_schema_for(schema),
+            )
             try:
                 return schema.model_validate(extract_json(retry.content))
             except (ValueError, ValidationError) as exc2:

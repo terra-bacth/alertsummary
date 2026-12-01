@@ -176,7 +176,9 @@ helm upgrade --install tsagent deploy/helm/tsagent -n tsagent \
 oc kustomize --load-restrictor LoadRestrictionsNone deploy/openshift/overlays/lab | oc apply -f -
 ```
 
-LLM presets: `values-vllm.yaml` (in-cluster vLLM), `values-ollama.yaml` (Ollama), `values-public-llm.yaml` (Gemini/OpenAI/Anthropic).
+LLM presets: `values-llama31-8b-cpu.yaml` (one Llama-3.1-8B on CPU vLLM, 32k window — the
+`--max-model-len 32768` deployment), `values-vllm.yaml` (in-cluster vLLM pair),
+`values-ollama.yaml` (Ollama), `values-public-llm.yaml` (Gemini/OpenAI/Anthropic).
 
 The chart's defaults are the files in `config/`. After editing them, run
 `scripts/sync-chart-config.sh`; the tests fail if the chart copy drifts.

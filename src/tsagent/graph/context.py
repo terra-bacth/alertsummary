@@ -56,10 +56,9 @@ def evidence_digest(
 ) -> str:
     """Render collected evidence within a hard total character budget.
 
-    The budget is what protects small models: podman ps / pcs status output can
-    be thousands of chars, and a single oversized result repeated across retries
-    is what pushes the report agent past a 4096-token window. Each result is
-    first capped at ``result_chars``, then the whole digest is clamped at
+    The budget matters on CPU inference, where prefill time is paid per token and
+    per chunk: podman ps / pcs status output can be thousands of chars. Each result
+    is first capped at ``result_chars``, then the whole digest is clamped at
     ``max_chars`` — truncating the last entry if needed — so callers can rely on
     the return value never exceeding ``max_chars`` characters.
     """

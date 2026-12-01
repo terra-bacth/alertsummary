@@ -1,0 +1,90 @@
+# Preset for a single Llama-3.1-8B-Instruct on CPU-only vLLM, 32768-token window.
+#
+#   helm upgrade --install tsagent deploy/helm/tsagent -f deploy/helm/tsagent/values-llama31-8b-cpu.yaml
+#
+# The server this matches (anything-llm namespace, exposed through a Route):
+#
+#   args: [--model, meta-llama/Llama-3.1-8B-Instruct, --max-model-len, "32768",
+#          --max-num-batched-tokens, "8192", --enable-chunked-prefill,
+#          --enable-prefix-caching, --max-num-seqs, "4"]
+#   env:  VLLM_CPU_KVCACHE_SPACE=20, OMP_NUM_THREADS=32, ONEDNN_MAX_CPU_ISA=AVX512_CORE_AMX
+#   resources: 32 CPU / 70Gi, /dev/shm 24Gi
+#
+# What that config is good at, and why this preset is shaped around it:
+#
+# * `--max-model-len 32768` is the *number* `max_context_tokens` below must equal. The gateway
+#   refuses a request that cannot fit (prompt + completion cap) instead of letting vLLM answer
+#   400 "maximum context length" and the report step degrade.
+# * `--max-num-batched-tokens 8192` + chunked prefill means a long prompt is prefilled in 8k
+#   chunks, so a ~2k-token report prompt is one or two chunks. Prefill on 32 CPU threads is what
+#   dominates latency; decode is cheap by comparison. Short prompts are the win, not short
+#   outputs.
+# * 20 GB of KV cache with 8B / bf16 / 32 layers is in the order of 80k tokens of capacity —
+#   enough that four concurrent requests at 32k would not fit, which is why `--max-num-seqs 4`
+#   is the real concurrency ceiling here and why the service runs one investigation at a time.
+# * Guided decoding (json_schema) costs grammar compilation on the first request and then hits
+#   xgrammar's cache; on CPU that is noise next to prefill, and it removes the parse-retry pass
+#   that used to double the cost of every step.
+llm:
+  default_profile: llama-31-8b
+  defaults:
+    # CPU prefill of a 2k prompt on 32 threads: tens of seconds. 500 s covers a long one.
+    timeout_seconds: 500
+    max_tokens: 1024
+    temperature: 0.1
+    max_attempts: 3
+    retry_backoff_seconds: 2
+    max_context_tokens: 32768 # == --max-model-len
+  profiles:
+    llama-31-8b:
+      # Served name is the HuggingFace id, exactly as passed to --model.
+      model: hosted_vllm/meta-llama/Llama-3.1-8B-Instruct
+      # The Route to the vLLM Service (port 8000 → /v1). No trailing slash.
+      api_base: "${TSAGENT_VLLM_API_BASE}"
+      # Only needed when vLLM runs with --api-key; the gateway omits the header when unset.
+      api_key_env: TSAGENT_VLLM_API_KEY
+      structured_output: json_schema
+      max_context_tokens: 32768
+      max_tokens: 900
+  # One model, one profile: every agent uses it. Add qwen-class overrides only if you deploy a
+  # second endpoint — splitting agents across two CPU models halves the KV cache budget each.
+  per_agent_overrides: {}
+  fallback_chain: []
+
+settings:
+  # Llama-3.1-8B is weak at multi-step tool choice under load. Reflection is an extra LLM call
+  # per step; with one CPU model it costs minutes and rarely changes the verdict. Start disabled,
+  # turn on once the pipeline is trusted end to end.
+  reflection:
+    enabled: false
+    max_retries: 1
+  investigation:
+    max_promql_queries: 4
+    max_node_commands: 5
+  report:
+    # ~1.8k-token prompt + 900-token completion, measured against this window: comfortable.
+    # The rendered report still contains every piece of evidence, not just what the model saw.
+    max_tokens: 900
+    evidence_items: 6
+    evidence_max_chars: 1500
+    evidence_result_chars: 250
+  ssh:
+    output_max_chars: 1500
+
+env:
+  TSAGENT_LOG_LEVEL: INFO
+  TSAGENT_LOG_FORMAT: json
+  # Shown in the vLLM server log as the prompt length; keep it while tuning budgets.
+  TSAGENT_LLM_PROFILE: ""
+
+# vLLM is reached over its Route (443) — into the proxy or straight through. 443 is already in
+# the chart's default egress list; this adds the direct service port in case you address the
+# Service instead of the Route.
+networkPolicy:
+  allowedEgress:
+    - description: Prometheus
+      ports: [9090, 443]
+    - description: director SSH
+      ports: [22]
+    - description: vLLM Route / Service
+      ports: [443, 8000]

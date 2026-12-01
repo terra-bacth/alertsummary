@@ -11,53 +11,77 @@ defaults:
   temperature: 0.1
   max_attempts: 3 # attempts against one profile before moving down the fallback chain
   retry_backoff_seconds: 2 # doubles per attempt, capped at 10s
+  # What the server accepts per request: vLLM's --max-model-len, plus the completion cap. The
+  # gateway refuses to send a request that cannot fit and says which knob is oversized, instead
+  # of letting vLLM answer 400 "maximum context length" and degrading the step. Set this to the
+  # --max-model-len of the deployment behind each profile.
+  max_context_tokens: 32768
 
 # structured_output controls how JSON is requested:
-#   response_format - the OpenAI field. vLLM implements this as guided decoding, which needs a
-#                     working backend (outlines/xgrammar); some builds reject it outright.
-#   prompt          - instruct the model instead. Always works, but a small model will produce
-#                     malformed JSON more often, and each failure costs a repair call.
-# Prefer response_format wherever the server supports it. The gateway detects a server that
-# rejects it and downgrades that profile automatically, logging a warning.
+#   json_schema     - sends the agent's Pydantic schema as an OpenAI json_schema response_format.
+#                     vLLM compiles it into a grammar (guided decoding, xgrammar by default), so
+#                     the answer cannot be malformed JSON, cannot miss a required key, cannot
+#                     exceed a maxItems cap, and stops at the closing brace: one pass, no repair
+#                     call — which on CPU inference is the difference between one LLM step and
+#                     three. This is the default.
+#   response_format - the older {"type": "json_object"} field: valid JSON, no shape guarantee.
+#   prompt          - instruct the model in the system message instead. For servers with no
+#                     structured-output backend. Each malformed answer costs a repair call.
+# Whichever is configured, the gateway downgrades a profile that rejects the field it sent
+# (missing guided-decoding backend, old build) and logs a warning; the downgrade sticks.
 profiles:
   llama-lab:
+    # Llama-3.1-8B-Instruct on CPU vLLM. api_base points at the Deployment's Route; override per
+    # environment with ${LLAMA_API_BASE} rather than editing this file.
     model: "hosted_vllm/meta-llama/Llama-3.1-8B-Instruct"
-    api_base: "http://olllama-anything-llm.apps.kaizen.utd.com/v1"
-    api_key_env: "123"
-    structured_output: prompt
+    api_base: "${LLAMA_API_BASE:-http://olllama-anything-llm.apps.kaizen.utd.com/v1}"
+    api_key_env: "TSAGENT_VLLM_API_KEY" # empty is fine: vLLM without --api-key ignores it
+    structured_output: json_schema
+    max_context_tokens: 32768
+    max_tokens: 900 # the report agent's ceiling; see report.max_tokens in settings.yaml
   qwen-lab:
     model: "hosted_vllm/Qwen/Qwen2.5-VL-7B-Instruct"
-    api_base: "http://qwenroute-anything-llm.apps.kaizen.utd.com/v1"
-    api_key_env: "123"
-    structured_output: prompt
+    api_base: "${QWEN_API_BASE:-http://qwenroute-anything-llm.apps.kaizen.utd.com/v1}"
+    api_key_env: "TSAGENT_VLLM_API_KEY"
+    structured_output: json_schema
   qwen3-lab:
     model: "hosted_vllm/Qwen/Qwen3-30B-A3B"
-    api_base: "http://qwen3route-anything-llm.apps.kaizen.utd.com/v1"
-    api_key_env: "123"
-    structured_output: prompt
+    api_base: "${QWEN3_API_BASE:-http://qwen3route-anything-llm.apps.kaizen.utd.com/v1}"
+    api_key_env: "TSAGENT_VLLM_API_KEY"
+    structured_output: json_schema
   ollama:
     model: "ollama/llama3.2:3b"
     api_base: "http://ollama.llm-serving.svc:11434"
-    structured_output: prompt
+    structured_output: json_schema
+    max_context_tokens: 8192
   gemini:
     model: "gemini/gemini-2.5-pro"
     api_key_env: "GEMINI_API_KEY"
     timeout_seconds: 120
+    max_context_tokens: 1000000
   openai:
     model: "gpt-4o"
     api_key_env: "OPENAI_API_KEY"
     timeout_seconds: 120
+    max_context_tokens: 128000
   anthropic:
     model: "claude-sonnet-5"
     api_key_env: "ANTHROPIC_API_KEY"
     timeout_seconds: 120
+    max_context_tokens: 200000
 
-# Per-agent model selection. Qwen tends to hold structured-output format better, which matters
-# most for the planner and PromQL agents; reflection is high-volume so it stays on the 8B.
+# Per-agent model selection. Empty is a valid and often correct answer: with a single deployed
+# model (e.g. only Llama-3.1-8B on CPU) every agent must resolve to a profile that actually
+# exists, and an override naming a Route that was never deployed fails that agent every time.
+# Fill these in only for models you really run; the routing below assumes the qwen-lab and
+# qwen3-lab Routes are up.
 per_agent_overrides:
   planner: qwen3-lab
   promql: llama-lab
   reflection: qwen3-lab
+  report: llama-lab
+  decision: llama-lab
+  node_agent: llama-lab
 
 # Profiles tried in order when the resolved profile keeps failing. Left empty on purpose:
 # incident context contains node names and log excerpts, so falling back to a public provider

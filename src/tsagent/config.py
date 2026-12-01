@@ -219,12 +219,14 @@ class ReportConfig(BaseModel):
     notify_timeout_seconds: float = 15
     # Env var holding a bearer token sent with the notification, for webhooks that need auth.
     notify_token_env: str = ""
-    # Budget for the RCA prompt. The defaults fit an 8B model with a 4096-token context; raise
-    # them when the report agent runs on a larger-context model.
-    max_tokens: int = 400
-    evidence_items: int = 3
-    evidence_max_chars: int = 600
-    evidence_result_chars: int = 120
+    # Budget for the RCA prompt. These bound the *prompt* only — the rendered report shows every
+    # piece of evidence regardless — so they are sized for a model with room to think (a 32768
+    # token vLLM deployment), not squeezed to a 4k window. Fit is enforced before each request by
+    # llm.yaml's max_context_tokens, not by starving the model here.
+    max_tokens: int = 900
+    evidence_items: int = 6
+    evidence_max_chars: int = 1500
+    evidence_result_chars: int = 250
 
 
 class SSHConfig(BaseModel):

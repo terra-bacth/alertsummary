@@ -221,8 +221,15 @@ async def test_node_command_budget_is_enforced(make_deps, repo, incident, app_co
 
     state = await run(deps, incident)
 
-    assert len(ssh.executed) == app_config.investigation.max_node_commands
-    assert any("budget" in c for c in state["caveats"])
+    # The fake repeats `df -h` for every proposal. The node agent blocks a command that has
+    # already run, so the run must end on the repeat guard with the budget accounted for —
+    # either way it is stopped, and the reason reaches the report as a caveat.
+    assert len(ssh.executed) == 1
+    repeat_notes = [e for e in state["node_evidence"] if "already ran" in e["result"]]
+    assert len(repeat_notes) == app_config.investigation.max_node_commands - 1
+    assert any(
+        "budget" in c or "different command" in c for c in state["caveats"]
+    )
 
 
 async def test_no_director_configured_keeps_the_run_metrics_only(make_deps, repo, incident):
