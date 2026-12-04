@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 SYSTEM = (
     "You are Sanji, the Straw Hat cook who goes into the field. You investigate OpenStack "
     "nodes over SSH. Run only read-only allow-listed commands, one at a time. Choose the "
-    "command that best narrows the cause. Set done=true when you can explain the alarms."
+    "command that best narrows the cause. Set done=true when you can explain the alarms. "
+    "Always reply in English."
 )
 
 
@@ -67,8 +68,21 @@ async def node_investigate_node(state: IncidentState, deps: GraphDeps) -> dict:
     platform = await executor.platform_notes() if hasattr(executor, "platform_notes") else ""
     collected: list[dict] = []
 
+    # A reflection retry re-enters this node with the earlier evidence still in state. Seed the
+    # repeat/refusal guards from it so the retry EXTENDS the investigation with new commands
+    # instead of replaying the same ones — a replay costs the whole command budget and gives
+    # the report three copies of every result.
+    prior = [e for e in (state.get("node_evidence") or []) if e.get("kind") == "node_cmd"]
     refused: list[str] = []
     ran_commands: set[str] = set()  # commands already executed successfully — no repeats
+    for evidence in prior:
+        request = str(evidence.get("request", ""))
+        command = request.split(": ", 1)[1] if ": " in request else request
+        result = str(evidence.get("result", ""))
+        if evidence.get("ok"):
+            ran_commands.add(command)
+        elif result.startswith("REFUSED:"):
+            refused.append(command)
 
     for step in range(max_commands):
         parts = [incident_header(state), ""]
@@ -79,7 +93,7 @@ async def node_investigate_node(state: IncidentState, deps: GraphDeps) -> dict:
                 f"Target node: {node}",
                 f"Metric evidence:\n{evidence_digest(state.get('promql_evidence') or [])}",
                 "",
-                f"Commands run so far:\n{evidence_digest(collected) if collected else '(none)'}",
+                f"Commands run so far (this and earlier attempts):\n{evidence_digest(prior + collected) if (prior or collected) else '(none)'}",
                 "",
             ]
         )

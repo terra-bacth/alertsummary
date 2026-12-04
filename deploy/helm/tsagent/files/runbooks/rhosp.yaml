@@ -19,8 +19,12 @@ alarms:
     Load high with low CPU utilisation points at IO wait — check node_disk_io_time_seconds_total.
 
   ServiceDown: |
-    OSP16+ services run as podman containers managed by systemd units named tripleo_*.
-    Check up for the service's exporter, then the tripleo_ unit and container state on the node.
+    OSP16+ services run as podman containers, but there are TWO layouts. Some are managed by
+    systemd units named tripleo_*; HA services (cinder-volume, galera, rabbitmq, redis) are
+    pacemaker bundles named <service>-podman-N and have NO systemd unit — for those use
+    `sudo pcs resource status` / `sudo pcs resource config` and `sudo podman ps -a --filter name=`.
+    Read container exit codes: Exited (143) is SIGTERM, a graceful stop (pacemaker stop or
+    migration), not a crash — check `sudo pcs status` for where the resource runs now.
 
   InstanceHighCpu: |
     Check node_cpu_seconds_total rate by mode. Steal time indicates contention on the

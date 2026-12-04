@@ -52,12 +52,16 @@ profiles:
     api_key_env: "ANTHROPIC_API_KEY"
     timeout_seconds: 120
 
-# Per-agent model selection. Qwen tends to hold structured-output format better, which matters
-# most for the planner and PromQL agents; reflection is high-volume so it stays on the 8B.
+# Per-agent model selection. Qwen tends to hold structured-output format better and reasons
+# more deeply, which matters for the planner, the reflection critic and — most of all — the
+# report agent, which has to weigh conflicting evidence into a root cause. The high-volume,
+# mechanical steps (promql generation, node command selection, the rule-first decision node)
+# stay on Llama, which is faster per call.
 per_agent_overrides:
   planner: qwen3-lab
   promql: llama-lab
   reflection: qwen3-lab
+  report: qwen3-lab
 
 # Profiles tried in order when the resolved profile keeps failing. Left empty on purpose:
 # incident context contains node names and log excerpts, so falling back to a public provider

@@ -39,7 +39,7 @@ _SCRIPT: tuple[tuple[str, dict], ...] = (
     }),
     ("plan.completed", {
         "type": "plan.completed", "status": "ok", "agent": "planner", "step": "plan",
-        "title": "Nami composed the plan,
+        "title": "Nami composed the plan",
         "detail": "2 hypotheses ranked, 3 metric checks queued.",
         "data": {"plan": {
             "hypotheses": [
@@ -55,7 +55,7 @@ _SCRIPT: tuple[tuple[str, dict], ...] = (
     }),
     ("agent.started_usopp", {
         "type": "agent.started", "status": "running", "agent": "promql", "step": "promql",
-        "title": "Usopp synthesising queries,
+        "title": "Usopp synthesising queries",
         "detail": "Grounding in the collectd_* namespace; adapting worked examples from the query library.",
     }),
     ("query.rejected", {
@@ -97,7 +97,7 @@ _SCRIPT: tuple[tuple[str, dict], ...] = (
     }),
     ("reflection.approved_promql", {
         "type": "reflection.approved", "status": "ok", "agent": "reflection", "step": "reflect_promql",
-        "title": "Chopper accepted PromQL evidence,
+        "title": "Chopper accepted PromQL evidence",
         "detail": "The queries confirm the hugepage pool is exhausted and nova_compute is failing its health check.",
     }),
     ("decision.made", {
@@ -110,7 +110,7 @@ _SCRIPT: tuple[tuple[str, dict], ...] = (
     ("agent.started_sanji", {
         "type": "agent.started", "status": "running", "agent": "node_agent", "step": "node",
         "node": "compute-0",
-        "title": "Sanji connecting via director hop,
+        "title": "Sanji connecting via director hop",
         "detail": "Inventory resolved via metalsmith — compute-0 → ctlplane 192.168.24.10.",
     }),
     ("cmd.refused", {
@@ -169,12 +169,12 @@ _SCRIPT: tuple[tuple[str, dict], ...] = (
     }),
     ("reflection.approved_node", {
         "type": "reflection.approved", "status": "ok", "agent": "reflection", "step": "reflect_node",
-        "title": "Chopper accepted node evidence,
+        "title": "Chopper accepted node evidence",
         "detail": "Commands converge on a memory/hugepage exhaustion picture; enough evidence to write the RCA.",
     }),
     ("agent.started_robin", {
         "type": "agent.started", "status": "running", "agent": "report", "step": "report",
-        "title": "Robin drafting the RCA,
+        "title": "Robin drafting the RCA",
         "detail": "Synthesising 7 pieces of evidence into the root-cause section.",
     }),
     ("report.ready", {

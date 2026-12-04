@@ -528,15 +528,19 @@ class SSHExecutor:
                 "host label %r matches %d inventory entries on its first label; refusing to guess",
                 node, len(matches),
             )
-        # Fallback: try director DNS resolution when inventory is empty.
-        resolved = await self._resolve_via_director(node)
-        if resolved:
-            logger.info(
-                "resolved node %r via director DNS -> %s (added to ephemeral inventory)",
-                node, resolved,
-            )
-            self._inventory[node] = resolved
-            return resolved
+            return None
+        # Fallback: director DNS resolution, but only when inventory discovery failed outright.
+        # When the inventory is known and simply does not list this node, the node is outside
+        # the overcloud — it must be refused, not quietly DNS-resolved around the inventory.
+        if not inventory:
+            resolved = await self._resolve_via_director(node)
+            if resolved:
+                logger.info(
+                    "resolved node %r via director DNS -> %s (added to ephemeral inventory)",
+                    node, resolved,
+                )
+                self._inventory[node] = resolved
+                return resolved
         return None
 
     async def _resolve_via_director(self, node: str) -> str | None:
@@ -588,6 +592,16 @@ class SSHExecutor:
         """Run an allow-listed read-only command on an overcloud node via the director hop."""
         validated = self.allowlist.validate(command, scope="overcloud")
         ip = await self.resolve_node(node)
+
+        if not ip and await self.list_nodes():
+            # The inventory is the authority on what is an overcloud node. An alarm label
+            # naming anything else is refused before any SSH happens — this is the boundary
+            # the README documents, and hostname fallbacks would quietly erase it.
+            known = ", ".join(sorted(await self.list_nodes())[:10])
+            raise CommandNotAllowed(
+                f"node {node!r} is not in the overcloud inventory (known: {known})"
+            )
+
         user = await self.overcloud_user()
 
         if ip:

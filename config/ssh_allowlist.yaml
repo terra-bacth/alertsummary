@@ -96,6 +96,8 @@ overcloud:
     description: pacemaker cluster status on controllers
   - pattern: '^sudo pcs resource status$'
     description: pacemaker resource status
+  - pattern: '^sudo pcs resource status [A-Za-z0-9._-]+$'
+    description: pacemaker status for one resource — shows where a bundle actually runs
   # A service named *-podman-N is a pacemaker bundle, not a systemd unit — this is how you
   # inspect one, and it is the command the agent needs for cinder-volume, galera, rabbitmq.
   - pattern: '^sudo pcs resource config [A-Za-z0-9._-]+$'

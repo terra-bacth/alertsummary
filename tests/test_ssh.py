@@ -53,6 +53,8 @@ def executor(director, allowlist) -> RecordingExecutor:
         "free -m",
         "uptime",
         "sudo pcs status",
+        "sudo pcs resource status openstack-cinder-volume-podman-0",
+        "sudo pcs resource config openstack-cinder-volume-podman-0",
         "ip -br addr",
     ],
 )

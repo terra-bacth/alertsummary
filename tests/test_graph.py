@@ -205,7 +205,12 @@ async def test_a_refused_command_is_recorded_and_does_not_stop_the_run(make_deps
 
 
 async def test_node_command_budget_is_enforced(make_deps, repo, incident, app_config):
-    """max_node_commands is 3 in the test config; a model that never stops must be stopped."""
+    """max_node_commands is 3 in the test config; a model that never stops must be stopped.
+
+    The model here proposes the SAME command every time. The budget bounds the proposals,
+    and the repeat blocker keeps the second and third from re-running a command that already
+    produced evidence.
+    """
     gateway = FakeGateway(
         {
             "planner": PLAN,
@@ -221,8 +226,76 @@ async def test_node_command_budget_is_enforced(make_deps, repo, incident, app_co
 
     state = await run(deps, incident)
 
-    assert len(ssh.executed) == app_config.investigation.max_node_commands
+    # The loop proposed exactly max_node_commands times and then stopped.
+    assert gateway.agents_called().count("node_agent") == app_config.investigation.max_node_commands
     assert any("budget" in c for c in state["caveats"])
+    # A command that already ran is evidence once, not three times.
+    assert ssh.executed == [("overcloud-compute-0", "df -h")]
+
+
+async def test_a_node_retry_extends_instead_of_replaying(make_deps, repo, incident):
+    """A reflection retry must not replay the earlier commands — that is how one
+    investigation ended up with three copies of every result in its report."""
+    gateway = FakeGateway(
+        {
+            "planner": PLAN,
+            "promql": QUERIES,
+            "reflection": [OK, {"verdict": "RETRY", "feedback": "check the container itself"}, OK],
+            "decision": {"decision": "need_node_access", "reason": "need logs"},
+            "node_agent": [
+                {"node": "overcloud-compute-0", "command": "df -h", "rationale": "check disk"},
+                {"done": True},
+                # Retry: the model proposes df -h AGAIN (already ran), then something new.
+                {"node": "overcloud-compute-0", "command": "df -h", "rationale": "again"},
+                {"node": "overcloud-compute-0", "command": "free -m", "rationale": "check mem"},
+                {"done": True},
+            ],
+            "report": RCA,
+        }
+    )
+    ssh = FakeSSH({"df -h": "/dev/vda1  50G  50G  0  100% /var", "free -m": "Mem: 64G ok"})
+    deps = make_deps(gateway=gateway, prometheus=FakePrometheus(), ssh=ssh, repo=repo)
+
+    state = await run(deps, incident)
+
+    assert state["retries"]["node"] == 1
+    # df -h ran once; the retry's repeat was blocked and free -m extended the investigation.
+    assert ssh.executed == [("overcloud-compute-0", "df -h"), ("overcloud-compute-0", "free -m")]
+    # The report shows each executed command exactly once.
+    assert state["report"]["markdown"].count("df -h") == 1
+    assert state["report"]["markdown"].count("free -m") == 1
+
+
+async def test_all_empty_metrics_shrink_confidence(make_deps, repo, incident):
+    """Every query answering 'empty result' is a blind metric side, not a healthy system."""
+    gateway = FakeGateway(
+        {
+            "planner": {
+                "hypotheses": ["disk full"],
+                "checks": [{"goal": "disk usage", "metric_hint": "collectd_df_df_complex"}],
+            },
+            "promql": {
+                "queries": [
+                    {"goal": "disk usage", "promql": "collectd_df_df_complex", "range_query": False}
+                ]
+            },
+            "reflection": OK,
+            "decision": {"decision": "sufficient", "reason": "nothing to log into"},
+            "report": {
+                "root_cause": "disk full",
+                "confidence": 1.0,
+                "recommendations": ["clean up"],
+                "timeline": [],
+            },
+        }
+    )
+    deps = make_deps(gateway=gateway, prometheus=FakePrometheus(), ssh=FakeSSH(), repo=repo)
+
+    await run(deps, incident)
+
+    report = await repo.get_report_for_incident(incident.id)
+    assert report.confidence <= 0.5
+    assert any("unverified" in c for c in report.caveats)
 
 
 async def test_no_director_configured_keeps_the_run_metrics_only(make_deps, repo, incident):

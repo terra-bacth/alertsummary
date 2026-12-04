@@ -137,7 +137,7 @@ def test_new_sections_have_safe_defaults():
     assert config.events.buffer_size == 4000
     assert config.orchestrator.resume_on_start is True
     assert config.demo.enabled is True
-    assert config.report.max_tokens == 900
+    assert config.report.max_tokens == 1600
 
 
 def test_new_sections_are_env_overridable(monkeypatch):

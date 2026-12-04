@@ -22,15 +22,18 @@ SYSTEM = (
 
 
 def _fallback_plan(state: IncidentState) -> InvestigationPlan:
-    """Used when the LLM is unreachable — a generic plan still beats no investigation."""
+    """Used when the LLM is unreachable — a generic plan still beats no investigation.
+
+    Three checks, not four: ``InvestigationPlan.checks`` caps at 3, and a fallback that
+    violates its own schema raises instead of degrading.
+    """
     nodes = affected_nodes(state) or ["the affected node"]
     return InvestigationPlan(
         hypotheses=["Unable to reach the planning model; running a generic health sweep."],
         checks=[
             {"goal": f"Is {nodes[0]} up and scraping?", "metric_hint": "up"},
             {"goal": "Filesystem usage on the affected node", "metric_hint": "node_filesystem_avail_bytes"},
-            {"goal": "CPU and load on the affected node", "metric_hint": "node_load5"},
-            {"goal": "Memory pressure on the affected node", "metric_hint": "node_memory_MemAvailable_bytes"},
+            {"goal": "Memory and load pressure on the affected node", "metric_hint": "node_memory_MemAvailable_bytes"},
         ],
     )
 
